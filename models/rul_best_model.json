@@ -1,0 +1,12 @@
+{
+  "best_model": "ANN",
+  "selection_metric": "validation RMSE",
+  "validation_metrics": {
+    "MAE": 11.237203598022461,
+    "MSE": 358.0065002441406,
+    "RMSE": 18.921059701933732,
+    "R2": 0.7834951877593994
+  },
+  "rul_cap": 125.0,
+  "random_state": 42
+}

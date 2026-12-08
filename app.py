@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 import tensorflow as tf
 from PIL import Image
+from sklearn.model_selection import train_test_split
 
 from image_validation import (
     ACCEPTANCE_THRESHOLD,
@@ -30,8 +31,18 @@ from image_validation import (
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_PATH = BASE_DIR / "Data" / "Turbofan_Engine_Degradation_Dataset.csv"
-ANN_MODEL_PATH = BASE_DIR / "models" / "ann_best.keras"
-ANN_PREPROCESSING_PATH = BASE_DIR / "models" / "ann_preprocessing.joblib"
+RUL_MODEL_PATH = BASE_DIR / "models" / "rul_best.keras"
+RUL_PREPROCESSING_PATH = BASE_DIR / "models" / "rul_best_preprocessing.joblib"
+RUL_RANDOM_STATE = 42
+RUL_ROLLING_WINDOW = 10
+RUL_SENSOR_COLUMNS = [f"sensor_{index}" for index in range(1, 22)]
+RUL_RAW_FEATURE_COLUMNS = [
+    "cycle",
+    "op_setting_1",
+    "op_setting_2",
+    "op_setting_3",
+    *RUL_SENSOR_COLUMNS,
+]
 IMAGE_MODEL_PATH = CLASSIFIER_MODEL_PATH
 BACKGROUND_IMAGE_PATH = BASE_DIR / "Data" / "BG.webp"
 CASTING_TRAIN_PATH = BASE_DIR / "Data" / "Image" / "train"
@@ -859,17 +870,88 @@ def load_casting_image_paths() -> dict[str, dict[str, list[Path]]]:
     }
 
 
-@st.cache_resource(show_spinner="Loading the trained ANN...")
-def load_ann_artifacts():
-    if not ANN_MODEL_PATH.is_file():
-        raise FileNotFoundError(f"Trained ANN model not found: {ANN_MODEL_PATH}")
-    if not ANN_PREPROCESSING_PATH.is_file():
+@st.cache_resource(show_spinner="Loading the best RUL model...")
+def load_rul_artifacts():
+    if not RUL_MODEL_PATH.is_file():
+        raise FileNotFoundError(f"Best RUL model not found: {RUL_MODEL_PATH}")
+    if not RUL_PREPROCESSING_PATH.is_file():
         raise FileNotFoundError(
-            f"ANN preprocessing data not found: {ANN_PREPROCESSING_PATH}"
+            f"RUL preprocessing data not found: {RUL_PREPROCESSING_PATH}"
         )
-    model = tf.keras.models.load_model(ANN_MODEL_PATH)
-    preprocessing = joblib.load(ANN_PREPROCESSING_PATH)
-    return model, preprocessing["scaler"], preprocessing["feature_columns"]
+    model = tf.keras.models.load_model(RUL_MODEL_PATH)
+    preprocessing = joblib.load(RUL_PREPROCESSING_PATH)
+    required_keys = {
+        "input_scaler",
+        "target_scaler",
+        "selected_features",
+        "selected_sensors",
+        "rul_cap",
+    }
+    missing_keys = required_keys.difference(preprocessing)
+    if missing_keys:
+        raise ValueError(
+            f"RUL preprocessing artifact is missing keys: {sorted(missing_keys)}"
+        )
+    if model.input_shape[-1] != len(preprocessing["selected_features"]):
+        raise ValueError(
+            "The saved RUL model input size does not match its preprocessing features."
+        )
+    return model, preprocessing
+
+
+@st.cache_data(show_spinner="Preparing RUL health reference...")
+def load_rul_health_reference(
+    csv_path: str,
+    dataset_mtime_ns: int,
+    rul_cap: float,
+) -> tuple[dict[str, float], dict[str, float]]:
+    source = pd.read_csv(csv_path).replace([np.inf, -np.inf], np.nan)
+    required_columns = {"engine_id", "cycle", "RUL", *RUL_SENSOR_COLUMNS}
+    missing_columns = required_columns.difference(source.columns)
+    if missing_columns:
+        raise ValueError(
+            f"Dataset is missing RUL health-reference columns: {sorted(missing_columns)}"
+        )
+
+    engines = np.sort(source["engine_id"].unique())
+    train_engines, _ = train_test_split(
+        engines,
+        test_size=0.30,
+        random_state=RUL_RANDOM_STATE,
+    )
+    train_frame = source.loc[source["engine_id"].isin(train_engines)].copy()
+    base_feature_columns = [
+        column
+        for column in train_frame.select_dtypes(include=[np.number]).columns
+        if column not in {"engine_id", "RUL"}
+    ]
+    train_medians = train_frame[base_feature_columns].median()
+    missing_medians = train_medians[train_medians.isna()].index.tolist()
+    if missing_medians:
+        raise ValueError(
+            f"Training data features are entirely missing: {missing_medians}"
+        )
+    train_frame.loc[:, base_feature_columns] = train_frame[
+        base_feature_columns
+    ].fillna(train_medians)
+    train_frame["RUL_clipped"] = train_frame["RUL"].clip(0, rul_cap)
+
+    healthy_train = train_frame.loc[
+        train_frame["RUL_clipped"] >= 0.8 * rul_cap,
+        RUL_SENSOR_COLUMNS,
+    ]
+    if healthy_train.empty:
+        healthy_train = train_frame[RUL_SENSOR_COLUMNS]
+
+    healthy_center = healthy_train.median()
+    healthy_scale = healthy_train.std(ddof=0)
+    fallback_scale = train_frame[RUL_SENSOR_COLUMNS].std(ddof=0)
+    healthy_scale = healthy_scale.where(healthy_scale > 1e-8, fallback_scale)
+    healthy_scale = healthy_scale.fillna(1.0).where(lambda values: values > 1e-8, 1.0)
+    return (
+        healthy_center.astype(float).to_dict(),
+        healthy_scale.astype(float).to_dict(),
+    )
 
 
 @st.cache_resource(show_spinner="Loading the trained image classifier...")
@@ -918,17 +1000,86 @@ def load_casting_reference_embeddings(
 
 def make_rul_prediction(
     model: tf.keras.Model,
-    scaler,
-    feature_columns: list[str],
-    input_row: pd.DataFrame,
+    preprocessing: dict,
+    input_history: pd.DataFrame,
+    healthy_center: dict[str, float],
+    healthy_scale: dict[str, float],
 ) -> float:
-    ordered_features = input_row.loc[:, feature_columns]
-    numeric_features = ordered_features.apply(pd.to_numeric, errors="coerce")
+    missing_columns = [
+        column for column in RUL_RAW_FEATURE_COLUMNS if column not in input_history
+    ]
+    if missing_columns:
+        raise ValueError(
+            "Telemetry history is missing required columns: "
+            + ", ".join(missing_columns)
+        )
+    if input_history.empty:
+        raise ValueError("Telemetry history must contain at least one row.")
+
+    history = input_history.copy()
+    if "engine_id" not in history:
+        history["engine_id"] = 0
+    if history["engine_id"].isna().any() or history["engine_id"].nunique() != 1:
+        raise ValueError("Provide telemetry history for exactly one engine.")
+
+    numeric_features = history.loc[:, RUL_RAW_FEATURE_COLUMNS].apply(
+        pd.to_numeric, errors="coerce"
+    )
     values = numeric_features.to_numpy(dtype=np.float64)
     if not np.isfinite(values).all():
-        raise ValueError("All model feature values must be finite numbers.")
-    scaled_features = scaler.transform(numeric_features)
-    prediction = float(model.predict(scaled_features, verbose=0).reshape(-1)[0])
+        raise ValueError("All telemetry features must be finite numbers.")
+    if (numeric_features["cycle"] < 1).any():
+        raise ValueError("Cycle values must be greater than or equal to 1.")
+    if numeric_features["cycle"].duplicated().any():
+        raise ValueError("Telemetry history cannot contain duplicate cycle values.")
+
+    history.loc[:, RUL_RAW_FEATURE_COLUMNS] = numeric_features
+    history = history.sort_values("cycle").reset_index(drop=True)
+    for sensor in RUL_SENSOR_COLUMNS:
+        sensor_values = history[sensor]
+        history[f"{sensor}_roll_mean_{RUL_ROLLING_WINDOW}"] = (
+            sensor_values.rolling(RUL_ROLLING_WINDOW, min_periods=1).mean()
+        )
+        history[f"{sensor}_roll_std_{RUL_ROLLING_WINDOW}"] = (
+            sensor_values.rolling(RUL_ROLLING_WINDOW, min_periods=2)
+            .std(ddof=0)
+            .fillna(0.0)
+        )
+        history[f"{sensor}_rate_{RUL_ROLLING_WINDOW}"] = (
+            sensor_values.diff(RUL_ROLLING_WINDOW) / RUL_ROLLING_WINDOW
+        ).fillna(0.0)
+
+    center = pd.Series(healthy_center).reindex(RUL_SENSOR_COLUMNS)
+    scale = pd.Series(healthy_scale).reindex(RUL_SENSOR_COLUMNS)
+    if center.isna().any() or scale.isna().any() or (scale <= 0).any():
+        raise ValueError("Health-index reference statistics are incomplete or invalid.")
+    health_deviation = (history[RUL_SENSOR_COLUMNS] - center) / scale
+    history["health_index"] = np.sqrt(
+        np.square(health_deviation).mean(axis=1)
+    ).astype(np.float32)
+
+    feature_columns = preprocessing["selected_features"]
+    missing_features = [
+        column for column in feature_columns if column not in history
+    ]
+    if missing_features:
+        raise ValueError(
+            "Engineered telemetry is missing model features: "
+            + ", ".join(missing_features)
+        )
+    ordered_features = history.loc[:, feature_columns]
+    feature_values = ordered_features.to_numpy(dtype=np.float64)
+    if not np.isfinite(feature_values).all():
+        raise ValueError("Engineered model features must be finite numbers.")
+
+    scaled_features = preprocessing["input_scaler"].transform(ordered_features)
+    scaled_prediction = model.predict(scaled_features[-1:], verbose=0).reshape(-1, 1)
+    if not np.isfinite(scaled_prediction).all():
+        raise ValueError("The model returned an invalid scaled RUL estimate.")
+    prediction = float(
+        preprocessing["target_scaler"].inverse_transform(scaled_prediction)[0, 0]
+    )
+    prediction = float(np.clip(prediction, 0.0, preprocessing["rul_cap"]))
     if not np.isfinite(prediction):
         raise ValueError("The model returned an invalid RUL estimate.")
     return prediction
@@ -1454,13 +1605,13 @@ def show_rul_prediction(df: pd.DataFrame) -> None:
         "Predict the remaining operational life of an engine using our AI-powered ANN model. Analyze telemetry sensor data to estimate the number of cycles remaining before failure, enabling predictive maintenance, improved reliability, and reduced downtime."
     )
 
-    model, scaler, feature_columns = load_ann_artifacts()
+    model, preprocessing = load_rul_artifacts()
     mode = st.radio(
         "Input source",
         ["Dataset example", "Upload telemetry CSV", "Manual Entries"],
         horizontal=True,
     )
-    input_row = None
+    input_history = None
     actual_rul = None
     example_context = None
 
@@ -1472,54 +1623,83 @@ def show_rul_prediction(df: pd.DataFrame) -> None:
         default_cycle = cycles[len(cycles) // 2]
         cycle = st.select_slider("Cycle", options=cycles, value=default_cycle)
         selected_row = engine_data.loc[engine_data["cycle"] == cycle].iloc[[0]]
-        input_row = selected_row.loc[:, feature_columns]
+        input_history = engine_data.loc[
+            engine_data["cycle"] <= cycle,
+            ["engine_id", *RUL_RAW_FEATURE_COLUMNS],
+        ].copy()
         actual_rul = float(selected_row["RUL"].iloc[0])
         example_context = f"Engine {engine_id}, cycle {cycle}"
         with st.expander("View selected model inputs"):
-            st.dataframe(input_row, width="stretch")
+            st.dataframe(input_history.tail(RUL_ROLLING_WINDOW), width="stretch")
     elif mode == "Upload telemetry CSV":
-        template_row = df.loc[:, feature_columns].iloc[[0]]
+        first_engine = sorted(df["engine_id"].unique().tolist())[0]
+        template_history = (
+            df.loc[df["engine_id"] == first_engine]
+            .sort_values("cycle")
+            .loc[:, RUL_RAW_FEATURE_COLUMNS]
+            .head(RUL_ROLLING_WINDOW)
+        )
         st.download_button(
-            "Download one-row CSV template",
-            template_row.to_csv(index=False).encode("utf-8"),
+            "Download telemetry-history CSV template",
+            template_history.to_csv(index=False).encode("utf-8"),
             file_name="rul_input_template.csv",
             mime="text/csv",
         )
         uploaded_csv = st.file_uploader(
-            "Upload a CSV with exactly one telemetry row",
+            "Upload one engine's telemetry history",
             type=["csv"],
             help=(
-                "Include these 25 model features: cycle, op_setting_1–3, "
-                "and sensor_1–21. Extra columns such as engine_id or RUL are ignored."
+                "Include cycle, op_setting_1–3, and sensor_1–21. Rows must be for "
+                "one engine with unique cycle numbers. Include at least 10 cycles "
+                "for useful rolling sensor features. Extra columns such as RUL are ignored."
             ),
         )
         if uploaded_csv is not None:
             uploaded_data = pd.read_csv(uploaded_csv)
             missing_columns = [
-                column for column in feature_columns if column not in uploaded_data
+                column
+                for column in RUL_RAW_FEATURE_COLUMNS
+                if column not in uploaded_data
             ]
             if missing_columns:
                 st.error(
-                    "CSV is missing required ANN features: "
+                    "CSV is missing required telemetry columns: "
                     + ", ".join(missing_columns)
                 )
-            elif len(uploaded_data) != 1:
-                st.error(
-                    f"Upload exactly one telemetry row; received {len(uploaded_data)}."
-                )
+            elif uploaded_data.empty:
+                st.error("The uploaded telemetry CSV has no rows.")
+            elif "engine_id" in uploaded_data and (
+                uploaded_data["engine_id"].isna().any()
+                or uploaded_data["engine_id"].nunique() != 1
+            ):
+                st.error("Upload telemetry for exactly one engine.")
             else:
-                input_row = uploaded_data.loc[:, feature_columns]
+                input_columns = (
+                    ["engine_id"] if "engine_id" in uploaded_data else []
+                ) + RUL_RAW_FEATURE_COLUMNS
+                input_history = (
+                    uploaded_data.loc[:, input_columns]
+                    .sort_values("cycle")
+                    .reset_index(drop=True)
+                )
                 with st.expander("View uploaded model inputs"):
-                    st.dataframe(input_row, width="stretch")
+                    st.dataframe(
+                        input_history.tail(RUL_ROLLING_WINDOW), width="stretch"
+                    )
+                if len(input_history) < RUL_ROLLING_WINDOW:
+                    st.info(
+                        "Fewer than 10 cycles were uploaded; rolling features use "
+                        "only the available history."
+                    )
     else:
         st.write(
-            "Enter values for all 25 input features. Fields start with "
-            "typical dataset medians; edit them to match the engine telemetry."
+            "Enter the current cycle and all 21 sensor values plus the three "
+            "operating settings. Fields start with dataset medians."
         )
-        median_values = df[feature_columns].median()
+        median_values = df[RUL_RAW_FEATURE_COLUMNS].median()
         manual_values = {}
         input_columns = st.columns(3)
-        for index, feature in enumerate(feature_columns):
+        for index, feature in enumerate(RUL_RAW_FEATURE_COLUMNS):
             with input_columns[index % len(input_columns)]:
                 default_value = float(median_values[feature])
                 if feature == "cycle":
@@ -1537,12 +1717,25 @@ def show_rul_prediction(df: pd.DataFrame) -> None:
                         format="%.5f",
                         key=f"manual_input_{feature}",
                     )
-        input_row = pd.DataFrame([manual_values], columns=feature_columns)
+        input_history = pd.DataFrame([manual_values], columns=RUL_RAW_FEATURE_COLUMNS)
+        st.info(
+            "Manual entry contains one cycle, so rolling standard deviation and "
+            "degradation-rate features are zero. Upload cycle history for trend-based inputs."
+        )
 
-    if input_row is not None and st.button("Predict RUL", type="primary"):
+    if input_history is not None and st.button("Predict RUL", type="primary"):
         try:
+            healthy_center, healthy_scale = load_rul_health_reference(
+                str(DATA_PATH),
+                DATA_PATH.stat().st_mtime_ns,
+                float(preprocessing["rul_cap"]),
+            )
             prediction = make_rul_prediction(
-                model, scaler, feature_columns, input_row
+                model,
+                preprocessing,
+                input_history,
+                healthy_center,
+                healthy_scale,
             )
         except ValueError as error:
             st.error(str(error))
@@ -1554,7 +1747,9 @@ def show_rul_prediction(df: pd.DataFrame) -> None:
                     f"{actual_rul:.0f} cycles; it is shown as a reference, not used "
                     "as a model input."
                 )
-            cycles_used = float(input_row["cycle"].iloc[0])
+            cycles_used = float(
+                pd.to_numeric(input_history["cycle"], errors="raise").max()
+            )
             rul_axis_min = min(0.0, cycles_used, prediction)
             rul_axis_max = max(1.0, cycles_used, prediction) * 1.1
             rul_figure = go.Figure(
